@@ -1,0 +1,181 @@
+from pathlib import Path
+import time
+import joblib
+import mlflow
+import pandas as pd
+from sklearn.ensemble import HistGradientBoostingRegressor
+from sklearn.metrics import mean_absolute_error, root_mean_squared_error
+
+
+class CashflowModelTrainer:
+    """Trains Behavior-Only vs Behavior+Market cashflow models and logs to MLflow."""
+
+    BEHAVIOR_COLUMNS = [
+        "prev_1d_net_cashflow",
+        "prev_1d_inflow_amount",
+        "prev_1d_outflow_amount",
+        "rolling_3d_net_cashflow",
+        "rolling_3d_outflow_amount",
+        "day_of_week",
+        "sim_age_days",
+    ]
+
+    MARKET_COLUMNS = [
+        "market_interest_rate_pct",
+        "market_inflation_rate_pct",
+        "market_activity_index",
+        "market_interest_lag1",
+        "market_inflation_lag1",
+        "market_activity_lag1",
+    ]
+
+    TARGET_COLUMN = "target_next_day_cashflow"
+
+    def __init__(
+        self,
+        featured_csv_path: str = "data/processed/model_ready_cashflow.csv",
+        saved_model_path: str = "models/best_cashflow_model.joblib",
+        mlflow_experiment_name: str = "bank_cashflow_mlops",
+        test_days_count: int = 12,
+    ) -> None:
+        self.featured_csv_path = Path(featured_csv_path)
+        self.saved_model_path = Path(saved_model_path)
+        self.mlflow_experiment_name = mlflow_experiment_name
+        self.test_days_count = test_days_count
+
+        self.train_df: pd.DataFrame | None = None
+        self.test_df: pd.DataFrame | None = None
+        self.behavior_only_model: HistGradientBoostingRegressor | None = None
+        self.behavior_plus_market_model: HistGradientBoostingRegressor | None = None
+        self.comparison_metrics_df: pd.DataFrame | None = None
+
+    def split_train_and_test_by_date(self, featured_df: pd.DataFrame) -> None:
+        """Split chronologically so future dates are tested without data leakage."""
+        sorted_df = featured_df.sort_values(["txn_date", "account_id"]).reset_index(drop=True)
+        unique_dates = sorted(sorted_df["txn_date"].unique())
+
+        split_index = max(1, len(unique_dates) - self.test_days_count)
+        cutoff_date = unique_dates[split_index]
+
+        self.train_df = sorted_df[sorted_df["txn_date"] < cutoff_date].copy()
+        self.test_df = sorted_df[sorted_df["txn_date"] >= cutoff_date].copy()
+
+    def build_regressor(self) -> HistGradientBoostingRegressor:
+        """Create a fast gradient boosting regressor for tabular cashflow forecasting."""
+        return HistGradientBoostingRegressor(
+            max_iter=150,
+            learning_rate=0.06,
+            max_depth=8,
+            min_samples_leaf=50,
+            random_state=42,
+        )
+
+    def fit_and_log_single_model(
+        self,
+        run_label: str,
+        feature_columns: list[str],
+    ) -> tuple[HistGradientBoostingRegressor, dict[str, float]]:
+        """Train one model variant, compute error metrics, and log to MLflow."""
+        x_train = self.train_df[feature_columns]
+        y_train = self.train_df[self.TARGET_COLUMN]
+        x_test = self.test_df[feature_columns]
+        y_test = self.test_df[self.TARGET_COLUMN]
+
+        regressor = self.build_regressor()
+        regressor.fit(x_train, y_train)
+        test_predictions = regressor.predict(x_test)
+
+        mean_abs_err = float(mean_absolute_error(y_test, test_predictions))
+        root_mean_sq_err = float(root_mean_squared_error(y_test, test_predictions))
+
+        with mlflow.start_run(run_name=run_label):
+            mlflow.log_param("feature_count", len(feature_columns))
+            mlflow.log_param("features_used", ", ".join(feature_columns))
+            mlflow.log_param("train_rows", len(self.train_df))
+            mlflow.log_param("test_rows", len(self.test_df))
+            mlflow.log_metric("mean_absolute_error", mean_abs_err)
+            mlflow.log_metric("root_mean_squared_error", root_mean_sq_err)
+
+        return regressor, {"mae": mean_abs_err, "rmse": root_mean_sq_err}
+
+    def run_training_comparison(self) -> pd.DataFrame:
+        """Train both models, compare market impact, and save best model bundle."""
+        start_clock = time.perf_counter()
+        featured_df = pd.read_csv(self.featured_csv_path, parse_dates=["txn_date"])
+        self.split_train_and_test_by_date(featured_df)
+
+        mlflow.set_experiment(self.mlflow_experiment_name)
+
+        behavior_cols = self.BEHAVIOR_COLUMNS
+        market_plus_behavior_cols = self.BEHAVIOR_COLUMNS + self.MARKET_COLUMNS
+
+        self.behavior_only_model, behavior_scores = self.fit_and_log_single_model(
+            run_label="01_customer_behavior_only",
+            feature_columns=behavior_cols,
+        )
+        self.behavior_plus_market_model, market_scores = self.fit_and_log_single_model(
+            run_label="02_customer_behavior_plus_market_trend",
+            feature_columns=market_plus_behavior_cols,
+        )
+
+        mae_improvement_pct = (
+            (behavior_scores["mae"] - market_scores["mae"]) / behavior_scores["mae"]
+        ) * 100.0
+        rmse_improvement_pct = (
+            (behavior_scores["rmse"] - market_scores["rmse"]) / behavior_scores["rmse"]
+        ) * 100.0
+
+        use_market_model = market_scores["mae"] <= behavior_scores["mae"]
+        winner_model = self.behavior_plus_market_model if use_market_model else self.behavior_only_model
+        winner_features = market_plus_behavior_cols if use_market_model else behavior_cols
+        winner_name = "Behavior + Market Trend" if use_market_model else "Behavior Only"
+
+        self.saved_model_path.parent.mkdir(parents=True, exist_ok=True)
+        model_artifact_bundle = {
+            "model_name": winner_name,
+            "feature_columns": winner_features,
+            "target_column": self.TARGET_COLUMN,
+            "trained_model": winner_model,
+        }
+        joblib.dump(model_artifact_bundle, self.saved_model_path)
+
+        self.comparison_metrics_df = pd.DataFrame([
+            {
+                "Model Variant": "Behavior Only",
+                "Features": len(behavior_cols),
+                "Mean Absolute Error": round(behavior_scores["mae"], 2),
+                "Root Mean Squared Error": round(behavior_scores["rmse"], 2),
+                "Mean Absolute Error Gain (%)": 0.0,
+                "Root Mean Squared Error Gain (%)": 0.0,
+            },
+            {
+                "Model Variant": "Behavior + Market Trend",
+                "Features": len(market_plus_behavior_cols),
+                "Mean Absolute Error": round(market_scores["mae"], 2),
+                "Root Mean Squared Error": round(market_scores["rmse"], 2),
+                "Mean Absolute Error Gain (%)": round(mae_improvement_pct, 2),
+                "Root Mean Squared Error Gain (%)": round(rmse_improvement_pct, 2),
+            },
+        ])
+
+        elapsed_seconds = time.perf_counter() - start_clock
+        self.display_training_report(winner_name, elapsed_seconds)
+        return self.comparison_metrics_df
+
+    def display_training_report(self, winner_name: str, elapsed_seconds: float) -> None:
+        """Display clean comparison table with full error metric names."""
+        print("\n" + "=" * 96)
+        print("  MODEL TRAINING & MARKET TREND ACCURACY COMPARISON")
+        print("  (Mean Absolute Error = average prediction mistake | Lower is better)")
+        print("=" * 96)
+        print(self.comparison_metrics_df.to_string(index=False))
+        print("-" * 96)
+        print(f"  Selected Best Model : {winner_name}")
+        print(f"  Saved Artifact Path : {self.saved_model_path}")
+        print(f"  Execution Speed     : {elapsed_seconds:.2f}s")
+        print("=" * 96)
+
+
+if __name__ == "__main__":
+    trainer = CashflowModelTrainer()
+    trainer.run_training_comparison()

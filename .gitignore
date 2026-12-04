@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+mlruns/
+mlflow.db
+data/raw/
+data/processed/
+.env
+.venv/
+venv/
