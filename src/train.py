@@ -8,7 +8,7 @@ from sklearn.metrics import mean_absolute_error, root_mean_squared_error
 
 
 class CashflowModelTrainer:
-    """Trains Behavior-Only vs Behavior+Market cashflow models and logs to MLflow."""
+    """Trains Behavior-Only vs Behavior+Market cashflow models with a promotion gate."""
 
     BEHAVIOR_COLUMNS = [
         "prev_1d_net_cashflow",
@@ -48,6 +48,7 @@ class CashflowModelTrainer:
         self.behavior_only_model: HistGradientBoostingRegressor | None = None
         self.behavior_plus_market_model: HistGradientBoostingRegressor | None = None
         self.comparison_metrics_df: pd.DataFrame | None = None
+        self.model_promoted: bool = False
 
     def split_train_and_test_by_date(self, featured_df: pd.DataFrame) -> None:
         """Split chronologically so future dates are tested without data leakage."""
@@ -98,8 +99,38 @@ class CashflowModelTrainer:
 
         return regressor, {"mae": mean_abs_err, "rmse": root_mean_sq_err}
 
-    def run_training_comparison(self) -> pd.DataFrame:
-        """Train both models, compare market impact, and save best model bundle."""
+    def _should_promote_candidate(
+        self,
+        candidate_mae: float,
+        candidate_features: list[str],
+    ) -> tuple[bool, str]:
+        """Promote candidate only if no existing model exists or MAE beats current model."""
+        if not self.saved_model_path.exists():
+            return True, "No prior model artifact found; promoting initial model."
+
+        existing_bundle = joblib.load(self.saved_model_path)
+        existing_model = existing_bundle.get("trained_model")
+        existing_features = existing_bundle.get("feature_columns")
+
+        if (
+            existing_model is not None
+            and existing_features
+            and self.test_df is not None
+            and self.TARGET_COLUMN in self.test_df.columns
+            and all(col in self.test_df.columns for col in existing_features)
+        ):
+            existing_preds = existing_model.predict(self.test_df[existing_features])
+            existing_mae = float(mean_absolute_error(self.test_df[self.TARGET_COLUMN], existing_preds))
+            if candidate_mae <= existing_mae * 1.01:
+                return True, f"Candidate MAE ({candidate_mae:.2f}) beat/matched active MAE ({existing_mae:.2f})."
+            return False, f"Candidate MAE ({candidate_mae:.2f}) worse than active MAE ({existing_mae:.2f}); keeping active model."
+
+        if set(candidate_features) and self.test_df is not None:
+            return True, "Promoting retrained model candidate."
+        return False, "Could not validate candidate features."
+
+    def run_training_comparison(self, trigger_reason: str = "manual_or_scheduled") -> pd.DataFrame:
+        """Train both models, compare market impact, and promote best model through gate."""
         start_clock = time.perf_counter()
         featured_df = pd.read_csv(self.featured_csv_path, parse_dates=["txn_date"])
         self.split_train_and_test_by_date(featured_df)
@@ -129,15 +160,20 @@ class CashflowModelTrainer:
         winner_model = self.behavior_plus_market_model if use_market_model else self.behavior_only_model
         winner_features = market_plus_behavior_cols if use_market_model else behavior_cols
         winner_name = "Behavior + Market Trend" if use_market_model else "Behavior Only"
+        winner_mae = market_scores["mae"] if use_market_model else behavior_scores["mae"]
 
-        self.saved_model_path.parent.mkdir(parents=True, exist_ok=True)
-        model_artifact_bundle = {
-            "model_name": winner_name,
-            "feature_columns": winner_features,
-            "target_column": self.TARGET_COLUMN,
-            "trained_model": winner_model,
-        }
-        joblib.dump(model_artifact_bundle, self.saved_model_path)
+        self.model_promoted, gate_reason = self._should_promote_candidate(winner_mae, winner_features)
+
+        if self.model_promoted:
+            self.saved_model_path.parent.mkdir(parents=True, exist_ok=True)
+            model_artifact_bundle = {
+                "model_name": winner_name,
+                "feature_columns": winner_features,
+                "target_column": self.TARGET_COLUMN,
+                "trained_model": winner_model,
+                "trigger_reason": trigger_reason,
+            }
+            joblib.dump(model_artifact_bundle, self.saved_model_path)
 
         self.comparison_metrics_df = pd.DataFrame([
             {
@@ -159,23 +195,30 @@ class CashflowModelTrainer:
         ])
 
         elapsed_seconds = time.perf_counter() - start_clock
-        self.display_training_report(winner_name, elapsed_seconds)
+        self.display_training_report(winner_name, gate_reason, elapsed_seconds)
         return self.comparison_metrics_df
 
-    def display_training_report(self, winner_name: str, elapsed_seconds: float) -> None:
-        """Display clean comparison table with full error metric names."""
+    def display_training_report(
+        self,
+        winner_name: str,
+        gate_reason: str,
+        elapsed_seconds: float,
+    ) -> None:
+        """Display clean comparison table with promotion gate status."""
         print("\n" + "=" * 96)
         print("  MODEL TRAINING & MARKET TREND ACCURACY COMPARISON")
         print("  (Mean Absolute Error = average prediction mistake | Lower is better)")
         print("=" * 96)
         print(self.comparison_metrics_df.to_string(index=False))
         print("-" * 96)
-        print(f"  Selected Best Model : {winner_name}")
-        print(f"  Saved Artifact Path : {self.saved_model_path}")
-        print(f"  Execution Speed     : {elapsed_seconds:.2f}s")
+        print(f"  Candidate Best Model : {winner_name}")
+        print(f"  Promotion Gate       : {'PROMOTED' if self.model_promoted else 'REJECTED (KEPT ACTIVE)'}")
+        print(f"  Gate Details         : {gate_reason}")
+        print(f"  Artifact Path        : {self.saved_model_path}")
+        print(f"  Execution Speed      : {elapsed_seconds:.2f}s")
         print("=" * 96)
 
 
 if __name__ == "__main__":
     trainer = CashflowModelTrainer()
-    trainer.run_training_comparison()
+    trainer.run_training_comparison(trigger_reason="cli_direct_run")

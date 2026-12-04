@@ -1,12 +1,15 @@
+import argparse
 from pathlib import Path
 import time
 import joblib
 import pandas as pd
 from sklearn.metrics import mean_absolute_error
 
+from src.train import CashflowModelTrainer
+
 
 class CashflowHealthMonitor:
-    """Monitors feature drift, mean absolute error, and retraining readiness."""
+    """Monitors feature drift, mean absolute error, and triggers automated retraining."""
 
     MONITORED_NUMERIC_COLUMNS = [
         "prev_1d_net_cashflow",
@@ -23,15 +26,18 @@ class CashflowHealthMonitor:
         saved_model_path: str = "models/best_cashflow_model.joblib",
         drift_z_threshold: float = 0.50,
         max_allowed_mean_absolute_error: float | None = None,
+        auto_retrain: bool = False,
     ) -> None:
         self.featured_csv_path = Path(featured_csv_path)
         self.saved_model_path = Path(saved_model_path)
         self.drift_z_threshold = drift_z_threshold
         self.max_allowed_mean_absolute_error = max_allowed_mean_absolute_error
+        self.auto_retrain = auto_retrain
 
         self.drift_report_df: pd.DataFrame | None = None
         self.observed_mean_absolute_error: float | None = None
         self.retrain_decision: str = "HEALTHY"
+        self.retrain_executed: bool = False
 
     def compute_feature_drift_table(
         self,
@@ -97,8 +103,17 @@ class CashflowHealthMonitor:
 
         return self.retrain_decision
 
+    def trigger_automated_retraining(self) -> None:
+        """Run trainer automatically when drift or error threshold triggers retraining."""
+        trainer = CashflowModelTrainer(
+            featured_csv_path=str(self.featured_csv_path),
+            saved_model_path=str(self.saved_model_path),
+        )
+        trainer.run_training_comparison(trigger_reason="monitor_drift_or_error_alert")
+        self.retrain_executed = True
+
     def run_health_check(self, recent_days: int = 10) -> str:
-        """Run drift and model health check on the latest window."""
+        """Run drift and model health check on the latest window; retrain if enabled."""
         start_clock = time.perf_counter()
         full_df = pd.read_csv(self.featured_csv_path, parse_dates=["txn_date"])
         full_df = full_df.sort_values(["txn_date", "account_id"]).reset_index(drop=True)
@@ -113,12 +128,15 @@ class CashflowHealthMonitor:
         self.drift_report_df = self.compute_feature_drift_table(reference_slice, recent_slice)
         decision = self.evaluate_retrain_trigger(recent_slice)
 
+        if decision == "RETRAIN_RECOMMENDED" and self.auto_retrain:
+            self.trigger_automated_retraining()
+
         elapsed_seconds = time.perf_counter() - start_clock
         self.display_monitoring_report(elapsed_seconds)
         return decision
 
     def display_monitoring_report(self, elapsed_seconds: float) -> None:
-        """Print clean drift table and overall monitoring health."""
+        """Print clean drift table, health decision, and auto-retrain status."""
         print("\n" + "=" * 78)
         print("  CASHFLOW MODEL & FEATURE DRIFT MONITORING REPORT")
         print("=" * 78)
@@ -132,10 +150,23 @@ class CashflowHealthMonitor:
         )
         print(f"  Recent Mean Absolute Error : {mae_text}")
         print(f"  Health Decision            : {self.retrain_decision}")
+        print(f"  Auto-Retrain Executed      : {'YES' if self.retrain_executed else 'NO'}")
         print(f"  Execution Speed            : {elapsed_seconds:.2f}s")
         print("=" * 78)
 
 
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="Monitor cashflow model drift and optionally retrain.")
+    parser.add_argument("--auto-retrain", action="store_true", help="Trigger retraining on drift/error alert.")
+    parser.add_argument("--recent-days", type=int, default=10, help="Recent window size in days.")
+    parser.add_argument("--drift-threshold", type=float, default=0.50, help="Standardized shift threshold.")
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
-    monitor = CashflowHealthMonitor()
-    monitor.run_health_check()
+    args = parse_args()
+    monitor = CashflowHealthMonitor(
+        drift_z_threshold=args.drift_threshold,
+        auto_retrain=args.auto_retrain,
+    )
+    monitor.run_health_check(recent_days=args.recent_days)
